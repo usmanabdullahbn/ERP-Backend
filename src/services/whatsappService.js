@@ -100,4 +100,56 @@ async function sendWhatsAppDocument(to, buffer, filename, mimeType, caption) {
   return { ok: true, data: sendData };
 }
 
-module.exports = { sendWhatsAppMessage, sendWhatsAppDocument, normalizeWhatsAppNumber };
+/*
+  Downloads an inbound WhatsApp media file (e.g. an image/screenshot).
+  Step 1: fetch the temporary download URL from Graph API using the media ID.
+  Step 2: download the binary bytes with the same Bearer token.
+*/
+async function downloadWhatsAppMedia(mediaId) {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  if (!accessToken) {
+    return { ok: false, error: 'WhatsApp access token missing' };
+  }
+  if (!mediaId) {
+    return { ok: false, error: 'Media ID missing' };
+  }
+
+  const metaRes = await fetch(`https://graph.facebook.com/v20.0/${encodeURIComponent(mediaId)}`, {
+    headers: { Authorization: `Bearer ${accessToken}` }
+  });
+  const metaData = await metaRes.json();
+  if (!metaRes.ok || !metaData.url) {
+    console.error('[whatsapp] media metadata fetch failed:', metaData);
+    return { ok: false, error: metaData?.error?.message || 'Failed to fetch media URL' };
+  }
+
+  if (!String(metaData.url).startsWith('https://')) {
+    return { ok: false, error: 'Invalid media download URL' };
+  }
+
+  const fileRes = await fetch(metaData.url, {
+    headers: { Authorization: `Bearer ${accessToken}` }
+  });
+  if (!fileRes.ok) {
+    console.error('[whatsapp] media download failed:', fileRes.status);
+    return { ok: false, error: `Failed to download media (${fileRes.status})` };
+  }
+
+  const contentLength = Number(fileRes.headers.get('content-length') || 0);
+  const MAX_MEDIA_BYTES = 10 * 1024 * 1024; // 10 MB
+  if (contentLength > MAX_MEDIA_BYTES) {
+    return { ok: false, error: 'Image is too large (max 10 MB)' };
+  }
+
+  const arrayBuffer = await fileRes.arrayBuffer();
+  if (arrayBuffer.byteLength > MAX_MEDIA_BYTES) {
+    return { ok: false, error: 'Image is too large (max 10 MB)' };
+  }
+  return {
+    ok: true,
+    buffer: Buffer.from(arrayBuffer),
+    mimeType: metaData.mime_type || fileRes.headers.get('content-type') || 'image/jpeg'
+  };
+}
+
+module.exports = { sendWhatsAppMessage, sendWhatsAppDocument, downloadWhatsAppMedia, normalizeWhatsAppNumber };

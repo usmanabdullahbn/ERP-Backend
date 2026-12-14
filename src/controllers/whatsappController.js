@@ -16,7 +16,14 @@ const BankAccount = require('../models/BankAccount');
 const BankTransaction = require('../models/BankTransaction');
 const WhatsAppUser = require('../models/WhatsAppUser');
 const WhatsAppMessage = require('../models/WhatsAppMessage');
-const { sendWhatsAppMessage, sendWhatsAppDocument } = require('../services/whatsappService');
+const { sendWhatsAppMessage, sendWhatsAppDocument, downloadWhatsAppMedia } = require('../services/whatsappService');
+const {
+  extractPaymentFromScreenshot,
+  matchAccountsForScreenshot,
+  resolveBankAccountReply,
+  resolveContraAccountReply
+} = require('../services/screenshotParserService');
+const { interpretNaturalLanguageCommand, isReadOnlyAction } = require('../services/aiCommandService');
 const { parseCommand } = require('../services/whatsappParser');
 const { renderReportPdf, renderReportExcel, humanDate } = require('../services/reportFileService');
 const { nextNumber } = require('../services/numberSequence');
@@ -33,6 +40,9 @@ const { postBill } = require('./billController');
 const SYS = require('../utils/systemAccounts');
 const {
   computeProfitAndLoss,
+  computeSalesProfitLoss,
+  computeSalesSummary,
+  computePurchaseSummary,
   computeBalanceSheet,
   computeTrialBalance,
   computeStockSummary,
@@ -322,7 +332,8 @@ exports.receiveWebhook = async (req, res) => {
 
     const phoneNumber = message.from;
     const wamid = message.id;
-    const text = message.text?.body || '';
+    const text = message.text?.body || message.image?.caption || '';
+    const imageMediaId = message.type === 'image' ? message.image?.id : null;
     const phoneNumberId = value?.metadata?.phone_number_id || '';
 
     if (!phoneNumber || !wamid) return;
@@ -352,20 +363,24 @@ exports.receiveWebhook = async (req, res) => {
     await runWithTenant(activeDbName, async () => {
       // Claim this message ID atomically so redelivered webhooks are a no-op.
       try {
-        await WhatsAppMessage.create({ whatsappMessageId: wamid, phoneNumber, message: text });
+        await WhatsAppMessage.create({
+          whatsappMessageId: wamid,
+          phoneNumber,
+          message: text || (imageMediaId ? '[image]' : '')
+        });
       } catch (err) {
         if (err.code === 11000) return; // already processed
         throw err;
       }
 
-      await handleIncomingMessage(phoneNumber, text);
+      await handleIncomingMessage(phoneNumber, text, { imageMediaId });
     });
   } catch (err) {
     console.error('[whatsapp] webhook handling error:', err);
   }
 };
 
-async function handleIncomingMessage(phoneNumber, text) {
+async function handleIncomingMessage(phoneNumber, text, { imageMediaId } = {}) {
   let waUser = await WhatsAppUser.findOne({ phoneNumber });
   if (!waUser) {
     waUser = await WhatsAppUser.create({ phoneNumber });
@@ -376,6 +391,8 @@ async function handleIncomingMessage(phoneNumber, text) {
     waUser.authenticated = false;
     waUser.state = 'NEW';
     waUser.erpUserId = null;
+    waUser.pendingScreenshot = null;
+    waUser.pendingAiCommand = null;
     await sendWhatsAppMessage(waUser.phoneNumber, '⏳ Your session expired due to inactivity.');
   }
 
@@ -383,11 +400,15 @@ async function handleIncomingMessage(phoneNumber, text) {
   await waUser.save();
 
   if (waUser.state !== 'READY') {
+    if (imageMediaId && !text) {
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Please log in first by sending your ERP email.');
+      return;
+    }
     await runAuthFlow(waUser, text);
     return;
   }
 
-  await runCommand(waUser, text);
+  await runCommand(waUser, text, { imageMediaId });
 }
 
 async function runAuthFlow(waUser, text) {
@@ -508,7 +529,7 @@ async function runAuthFlow(waUser, text) {
   parsed and dispatched independently, in order, with its own reply, so a
   batch behaves exactly like sending the same lines as separate messages.
 */
-async function runCommand(waUser, text) {
+async function runCommand(waUser, text, { imageMediaId } = {}) {
   const wholeCommand = parseCommand(text);
 
   // A pending delete confirmation captures the reply unless it's a logout —
@@ -517,6 +538,21 @@ async function runCommand(waUser, text) {
   // its own standalone reply, not part of a batch.
   if (waUser.pendingConfirmation?.action && wholeCommand?.action !== 'LOGOUT') {
     await handleDeleteConfirmation(waUser, text);
+    return;
+  }
+
+  if (imageMediaId) {
+    await handlePaymentScreenshot(waUser, imageMediaId, text);
+    return;
+  }
+
+  if (waUser.pendingScreenshot?.step && wholeCommand?.action !== 'LOGOUT') {
+    await handlePendingScreenshotReply(waUser, text);
+    return;
+  }
+
+  if (waUser.pendingAiCommand?.commandText && wholeCommand?.action !== 'LOGOUT') {
+    await handlePendingAiCommandConfirmation(waUser, text);
     return;
   }
 
@@ -645,12 +681,16 @@ async function handleWhatsAppMultiCompanyCommand(waUser, rawText) {
   return true;
 }
 
-async function dispatchLine(waUser, command, rawText) {
+async function dispatchLine(waUser, command, rawText, { skipAiFallback = false } = {}) {
   if (await handleWhatsAppMultiCompanyCommand(waUser, rawText)) {
     return;
   }
 
   if (!command) {
+    if (!skipAiFallback) {
+      const handled = await handleAiCommandFallback(waUser, rawText);
+      if (handled) return;
+    }
     await sendWhatsAppMessage(waUser.phoneNumber, fallbackHint(rawText));
     return;
   }
@@ -660,6 +700,8 @@ async function dispatchLine(waUser, command, rawText) {
     waUser.state = 'NEW';
     waUser.erpUserId = null;
     waUser.pendingConfirmation = NO_PENDING_CONFIRMATION;
+    waUser.pendingScreenshot = null;
+    waUser.pendingAiCommand = null;
     await waUser.save();
     await sendWhatsAppMessage(waUser.phoneNumber, 'You have been logged out.');
     return;
@@ -772,6 +814,18 @@ async function dispatchLine(waUser, command, rawText) {
 
   if (command.action === 'REPORT_PL') {
     await handleReportPL(waUser, command.data);
+  }
+
+  if (command.action === 'REPORT_SALES_PL') {
+    await handleReportSalesPL(waUser, command.data);
+  }
+
+  if (command.action === 'REPORT_SALES_SUMMARY') {
+    await handleReportSalesSummary(waUser, command.data);
+  }
+
+  if (command.action === 'REPORT_PURCHASE_SUMMARY') {
+    await handleReportPurchaseSummary(waUser, command.data);
   }
 
   if (command.action === 'REPORT_BALANCE_SHEET') {
@@ -2152,6 +2206,545 @@ async function handleReportBalance(waUser, data) {
   await deliverReport(waUser, data.format, spec, textBody);
 }
 
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
+}
+
 /*
   Looks a single name/code up across both Customer and Supplier (a plain
   ledger request doesn't say which side of the books it's on), using the
@@ -2366,6 +2959,545 @@ async function handleReportLedger(waUser, data) {
   await deliverReport(waUser, data.format, spec, textBody);
 }
 
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
+}
+
 function periodLabel(data) {
   return `${capitalize(data.label)} (${humanDate(data.from)} – ${humanDate(data.to)})`;
 }
@@ -2395,6 +3527,545 @@ async function handleReportPL(waUser, data) {
   await deliverReport(waUser, data.format, spec, textBody);
 }
 
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
+}
+
 async function handleReportBalanceSheet(waUser, data) {
   if (!(await requireReportPermission(waUser))) return;
 
@@ -2422,6 +4093,545 @@ async function handleReportBalanceSheet(waUser, data) {
   await deliverReport(waUser, data.format, spec, textBody);
 }
 
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
+}
+
 async function handleReportTrialBalance(waUser, data) {
   if (!(await requireReportPermission(waUser))) return;
 
@@ -2444,6 +4654,545 @@ async function handleReportTrialBalance(waUser, data) {
   };
 
   await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
 }
 
 async function handleReportStock(waUser, data) {
@@ -2494,6 +5243,545 @@ async function handleReportStock(waUser, data) {
   await deliverReport(waUser, data.format, spec, textBody);
 }
 
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
+}
+
 async function handleReportAgedReceivables(waUser, data) {
   if (!(await requireReportPermission(waUser))) return;
 
@@ -2532,6 +5820,545 @@ async function handleReportAgedReceivables(waUser, data) {
   };
 
   await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
 }
 
 async function handleReportAgedPayables(waUser, data) {
@@ -2574,6 +6401,545 @@ async function handleReportAgedPayables(waUser, data) {
   await deliverReport(waUser, data.format, spec, textBody);
 }
 
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
+}
+
 async function handleReportPendingOrders(waUser, data) {
   if (!(await requireReportPermission(waUser))) return;
 
@@ -2606,6 +6972,545 @@ async function handleReportPendingOrders(waUser, data) {
   await deliverReport(waUser, data.format, spec, textBody);
 }
 
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
+}
+
 async function handleReportPendingPurchaseOrders(waUser, data) {
   if (!(await requireReportPermission(waUser))) return;
 
@@ -2636,4 +7541,543 @@ async function handleReportPendingPurchaseOrders(waUser, data) {
   };
 
   await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesPL(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesProfitLoss({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Profit & Loss*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netSale || 0)}\n` +
+    `COGS: ${fmt(s.cogs || 0)}\n` +
+    `Gross Profit: *${fmt(s.grossProfit || 0)}* (${s.marginPct || 0}%)`;
+
+  const spec = {
+    title: 'Sales Profit & Loss',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netSale || 0)}`,
+          `COGS: ${fmt(s.cogs || 0)}`,
+          `Gross Profit: ${fmt(s.grossProfit || 0)} (${s.marginPct || 0}%)`
+        ]
+      },
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.netSale),
+              fmt(p.cogs),
+              fmt(p.grossProfit),
+              `${p.marginPct}%`
+            ])
+          }
+        : null,
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Net Sale', 'COGS', 'Gross Profit', 'Margin %'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.netSale),
+              fmt(c.cogs),
+              fmt(c.grossProfit),
+              `${c.marginPct}%`
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportSalesSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeSalesSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Sales Summary*\n${range}\n\n` +
+    `Invoices: ${s.invoiceCount || 0}\n` +
+    `Net Sales: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Sales Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Invoices: ${s.invoiceCount || 0}`,
+          `Net Sales: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.customerRows?.length
+        ? {
+            heading: 'By Customer',
+            columns: ['Customer', 'Invoices', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.customerRows.map((c) => [
+              c.customerName || '',
+              c.invoiceCount,
+              fmt(c.grandTotal),
+              fmt(c.amountPaid),
+              fmt(c.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Price', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgPrice),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportPurchaseSummary(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computePurchaseSummary({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📊 *Purchase Summary*\n${range}\n\n` +
+    `Bills: ${s.billCount || 0}\n` +
+    `Net Purchases: ${fmt(s.netAmount || 0)}\n` +
+    `Tax: ${fmt(s.tax || 0)}\n` +
+    `Grand Total: *${fmt(s.grandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.amountPaid || 0)} | Balance Due: ${fmt(s.balanceDue || 0)}`;
+
+  const spec = {
+    title: 'Purchase Summary',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Bills: ${s.billCount || 0}`,
+          `Net Purchases: ${fmt(s.netAmount || 0)}`,
+          `Tax: ${fmt(s.tax || 0)}`,
+          `Grand Total: ${fmt(s.grandTotal || 0)}`,
+          `Balance Due: ${fmt(s.balanceDue || 0)}`
+        ]
+      },
+      result.supplierRows?.length
+        ? {
+            heading: 'By Supplier',
+            columns: ['Supplier', 'Bills', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.supplierRows.map((sup) => [
+              sup.supplierName || '',
+              sup.billCount,
+              fmt(sup.grandTotal),
+              fmt(sup.amountPaid),
+              fmt(sup.balanceDue)
+            ])
+          }
+        : null,
+      result.productRows?.length
+        ? {
+            heading: 'By Product',
+            columns: ['SKU', 'Product', 'Qty', 'Avg Cost', 'Net Amount'],
+            rows: result.productRows.map((p) => [
+              p.sku || '',
+              p.productName || '',
+              p.quantity,
+              fmt(p.avgCost),
+              fmt(p.netAmount)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+function buildScreenshotNarration(extracted, partyLabel, caption) {
+  const parts = [];
+  if (caption) parts.push(caption.trim());
+  else if (extracted.purpose) parts.push(extracted.purpose);
+
+  if (partyLabel) parts.push(partyLabel);
+  else if (extracted.direction === 'OUT' && extracted.receiverTitle) parts.push(`To: ${extracted.receiverTitle}`);
+  else if (extracted.direction === 'IN' && extracted.senderTitle) parts.push(`From: ${extracted.senderTitle}`);
+
+  if (extracted.reference) parts.push(`Ref: ${extracted.reference}`);
+  return parts.join(' | ') || 'WhatsApp bank payment screenshot';
+}
+
+async function handlePaymentScreenshot(waUser, mediaId, caption) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  const media = await downloadWhatsAppMedia(mediaId);
+  if (!media.ok) {
+    await sendWhatsAppMessage(waUser.phoneNumber, `❌ Could not download screenshot: ${media.error}`);
+    return;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractPaymentFromScreenshot(media.buffer, media.mimeType, caption);
+  } catch (err) {
+    console.error('[whatsapp] screenshot parse failed:', err);
+    if (err.code === 'MISSING_API_KEY') {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '⚠️ Gemini API key is not set yet. Please add GEMINI_API_KEY in backend/.env to read screenshots.'
+      );
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not read payment details from this screenshot. Please try a clearer image.');
+    return;
+  }
+
+  if (!extracted.isPaymentScreenshot || !(extracted.amount > 0)) {
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      '❌ No valid bank payment amount was found in this image. Please send a clear bank transfer screenshot.'
+    );
+    return;
+  }
+
+  const matched = await matchAccountsForScreenshot(extracted, caption);
+
+  if (matched.allBankAccounts.length === 0) {
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ No active Bank/Cash accounts exist in the ERP yet. Please create one first.');
+    return;
+  }
+
+  const pending = {
+    step: null,
+    amount: extracted.amount,
+    date: extracted.date || new Date().toISOString().slice(0, 10),
+    direction: matched.direction,
+    reference: extracted.reference || '',
+    narration: buildScreenshotNarration(
+      { ...extracted, direction: matched.direction },
+      matched.matchedPartyLabel,
+      caption
+    ),
+    bankAccountId: matched.bankAccount ? String(matched.bankAccount._id) : null,
+    bankGlAccountId: matched.bankAccount?.account ? String(matched.bankAccount.account._id) : null,
+    bankLabel: matched.bankAccount
+      ? `${matched.bankAccount.name}${matched.bankAccount.account?.code ? ` (${matched.bankAccount.account.code})` : ''}`
+      : '',
+    contraAccountId: matched.contraAccount ? String(matched.contraAccount._id) : null,
+    contraLabel: matched.contraAccount ? `${matched.contraAccount.name} (${matched.contraAccount.code})` : '',
+    partyLabel: matched.matchedPartyLabel || ''
+  };
+
+  await advanceScreenshotFlow(waUser, pending);
+}
+
+async function advanceScreenshotFlow(waUser, pending) {
+  if (pending.direction !== 'IN' && pending.direction !== 'OUT') {
+    pending.step = 'NEED_DIRECTION';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read*\nAmount: ${fmt(pending.amount)}\nDate: ${pending.date}${pending.reference ? `\nRef: ${pending.reference}` : ''}\n\n` +
+        'Is this money *IN* (received) or *OUT* (paid)?\nReply *IN*, *OUT*, or *CANCEL*.'
+    );
+    return;
+  }
+
+  if (!pending.bankGlAccountId) {
+    const bankAccounts = await BankAccount.find({ isActive: true }).populate('account').sort({ name: 1 });
+    pending.step = 'NEED_BANK';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    const listText = bankAccounts
+      .map((b, idx) => `${idx + 1}. ${b.name}${b.bankName ? ` (${b.bankName})` : ''}`)
+      .join('\n');
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        `Bank account auto-detect nahi ho saka. Yeh kis bank account se hai?\n${listText}\n\n` +
+        'Reply with the number or bank name (or *CANCEL*).'
+    );
+    return;
+  }
+
+  if (!pending.contraAccountId) {
+    pending.step = 'NEED_CONTRA';
+    waUser.pendingScreenshot = pending;
+    waUser.markModified('pendingScreenshot');
+    await waUser.save();
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `📄 *Screenshot Read* (${pending.direction === 'IN' ? 'Money IN' : 'Money OUT'})\n` +
+        `Amount: ${fmt(pending.amount)} | Bank: ${pending.bankLabel}\n` +
+        `Date: ${pending.date}${pending.reference ? ` | Ref: ${pending.reference}` : ''}\n\n` +
+        'Yeh kis account se hogi? (Account name, code, customer, ya supplier ka naam likhein — ya *LIST* likhein accounts dekhne ke liye, ya *CANCEL*)'
+    );
+    return;
+  }
+
+  pending.step = 'CONFIRM';
+  waUser.pendingScreenshot = pending;
+  waUser.markModified('pendingScreenshot');
+  await waUser.save();
+
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `📝 *Confirm Journal Entry*\n\n` +
+      `Debit: ${debitLabel} — ${fmt(pending.amount)}\n` +
+      `Credit: ${creditLabel} — ${fmt(pending.amount)}\n` +
+      `Date: ${pending.date}\n` +
+      `${pending.reference ? `Ref: ${pending.reference}\n` : ''}` +
+      `Narration: ${pending.narration}\n\n` +
+      'Reply *YES* to post or *NO* to cancel.'
+  );
+}
+
+async function handlePendingScreenshotReply(waUser, text) {
+  const trimmed = String(text || '').trim();
+  const lower = trimmed.toLowerCase();
+  const pending = { ...waUser.pendingScreenshot };
+
+  if (lower === 'cancel' || (pending.step !== 'CONFIRM' && lower === 'no')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+    return;
+  }
+
+  if (pending.step === 'NEED_DIRECTION') {
+    if (lower === 'in' || lower === 'received' || lower === 'deposit') {
+      pending.direction = 'IN';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    if (lower === 'out' || lower === 'paid' || lower === 'sent' || lower === 'payment') {
+      pending.direction = 'OUT';
+      await advanceScreenshotFlow(waUser, pending);
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *IN*, *OUT*, or *CANCEL*.');
+    return;
+  }
+
+  if (pending.step === 'NEED_BANK') {
+    const bankAcc = await resolveBankAccountReply(trimmed);
+    if (!bankAcc || !bankAcc.account) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Bank account not matched. Please reply with the number or exact name (or *CANCEL*).');
+      return;
+    }
+    pending.bankAccountId = String(bankAcc._id);
+    pending.bankGlAccountId = String(bankAcc.account._id);
+    pending.bankLabel = `${bankAcc.name}${bankAcc.account.code ? ` (${bankAcc.account.code})` : ''}`;
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'NEED_CONTRA') {
+    if (lower === 'list') {
+      const accounts = await Account.find({ isActive: true }).sort({ code: 1 }).limit(30).lean();
+      const lines = accounts.map((a) => `• ${a.code} — ${a.name}`).join('\n');
+      await sendWhatsAppMessage(waUser.phoneNumber, `📋 *Accounts:*\n${lines}\n\nReply with account code or name (or *CANCEL*).`);
+      return;
+    }
+
+    const resolved = await resolveContraAccountReply(trimmed, pending.direction);
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        waUser.phoneNumber,
+        '❌ Account not found or ambiguous. Reply with exact account code/name, *LIST*, or *CANCEL*.'
+      );
+      return;
+    }
+
+    if (String(resolved.account._id) === String(pending.bankGlAccountId)) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Contra account cannot be the same as the bank account.');
+      return;
+    }
+
+    pending.contraAccountId = String(resolved.account._id);
+    pending.contraLabel = `${resolved.account.name} (${resolved.account.code})`;
+    if (resolved.partyLabel) {
+      pending.narration = `${resolved.partyLabel} | ${pending.narration}`;
+    }
+    await advanceScreenshotFlow(waUser, pending);
+    return;
+  }
+
+  if (pending.step === 'CONFIRM') {
+    if (lower === 'yes' || lower === 'y') {
+      await postScreenshotJournal(waUser, pending);
+      return;
+    }
+    if (lower === 'no' || lower === 'n') {
+      waUser.pendingScreenshot = null;
+      await waUser.save();
+      await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. No journal entry was posted.');
+      return;
+    }
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to post the journal entry, or *NO* to cancel.');
+  }
+}
+
+async function postScreenshotJournal(waUser, pending) {
+  const permissions = await getPermissions(waUser);
+  if (!hasPermission(permissions, 'accounting.manage')) {
+    waUser.pendingScreenshot = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, "❌ You don't have permission to post journal entries.");
+    return;
+  }
+
+  // Atomically claim & clear pendingScreenshot so a rapid double "YES" cannot post twice.
+  const claimed = await WhatsAppUser.findOneAndUpdate(
+    { _id: waUser._id, 'pendingScreenshot.step': 'CONFIRM' },
+    { $set: { pendingScreenshot: null } },
+    { new: false }
+  );
+  if (!claimed) {
+    return;
+  }
+  waUser.pendingScreenshot = null;
+
+  const debitAccountId = pending.direction === 'IN' ? pending.bankGlAccountId : pending.contraAccountId;
+  const creditAccountId = pending.direction === 'IN' ? pending.contraAccountId : pending.bankGlAccountId;
+  const debitLabel = pending.direction === 'IN' ? pending.bankLabel : pending.contraLabel;
+  const creditLabel = pending.direction === 'IN' ? pending.contraLabel : pending.bankLabel;
+
+  try {
+    const entry = await withTransaction(async () => {
+      return postJournal({
+        date: pending.date ? new Date(pending.date) : new Date(),
+        sourceType: 'MANUAL',
+        reference: pending.reference || '',
+        narration: pending.narration || 'WhatsApp bank payment screenshot',
+        lines: [
+          { account: debitAccountId, debit: pending.amount, credit: 0, memo: pending.narration || '' },
+          { account: creditAccountId, debit: 0, credit: pending.amount, memo: pending.narration || '' }
+        ],
+        createdBy: waUser.erpUserId
+      });
+    });
+
+    await sendWhatsAppMessage(
+      waUser.phoneNumber,
+      `✅ Journal entry posted.\n\nEntry #: ${entry.entryNumber}\nDebit: ${debitLabel} — ${fmt(pending.amount)}\nCredit: ${creditLabel} — ${fmt(pending.amount)}`
+    );
+  } catch (err) {
+    console.error('[whatsapp] screenshot journal post failed:', err);
+    await sendWhatsAppMessage(waUser.phoneNumber, '❌ Journal entry could not be posted. Please try again.');
+  }
+}
+
+async function handleAiCommandFallback(waUser, rawText) {
+  let aiResult = null;
+  try {
+    aiResult = await interpretNaturalLanguageCommand(rawText);
+  } catch (err) {
+    console.error('[whatsapp] AI fallback parse failed:', err);
+    return false;
+  }
+
+  if (!aiResult?.commandText) return false;
+
+  const parsedCommand = parseCommand(aiResult.commandText);
+  if (!parsedCommand || parsedCommand.action === 'LOGOUT') return false;
+
+  if (isReadOnlyAction(parsedCommand.action)) {
+    await dispatchLine(waUser, parsedCommand, aiResult.commandText, { skipAiFallback: true });
+    return true;
+  }
+
+  waUser.pendingAiCommand = {
+    commandText: aiResult.commandText,
+    summary: aiResult.summary || aiResult.commandText
+  };
+  waUser.markModified('pendingAiCommand');
+  await waUser.save();
+
+  await sendWhatsAppMessage(
+    waUser.phoneNumber,
+    `🤖 *Samjha gaya command:*\n${aiResult.summary}\n\n` +
+      `Command: \`${aiResult.commandText}\`\n\n` +
+      'Kya main yeh execute kar doon? Reply *YES* ya *NO*.'
+  );
+  return true;
+}
+
+async function handlePendingAiCommandConfirmation(waUser, text) {
+  const answer = String(text || '').trim().toLowerCase();
+
+  if (answer === 'yes' || answer === 'y') {
+    const claimed = await WhatsAppUser.findOneAndUpdate(
+      { _id: waUser._id, pendingAiCommand: { $ne: null } },
+      { $set: { pendingAiCommand: null } },
+      { new: false }
+    );
+    const pending = claimed?.pendingAiCommand;
+    waUser.pendingAiCommand = null;
+
+    if (!pending?.commandText) return;
+
+    const parsedCommand = parseCommand(pending.commandText);
+    if (!parsedCommand) {
+      await sendWhatsAppMessage(waUser.phoneNumber, '❌ Could not execute interpreted command. Please try rephrasing.');
+      return;
+    }
+
+    await dispatchLine(waUser, parsedCommand, pending.commandText, { skipAiFallback: true });
+    return;
+  }
+
+  if (answer === 'no' || answer === 'n' || answer === 'cancel') {
+    waUser.pendingAiCommand = null;
+    await waUser.save();
+    await sendWhatsAppMessage(waUser.phoneNumber, 'Cancelled. Nothing was changed.');
+    return;
+  }
+
+  await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
 }

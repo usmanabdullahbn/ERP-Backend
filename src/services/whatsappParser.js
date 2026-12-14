@@ -565,6 +565,15 @@ function parseReport(text) {
   if (!match) return null;
   const topic = match[1].toLowerCase().trim();
 
+  if (/^sales\s*(p&l|pl\b|profit)/.test(topic)) {
+    return { action: 'REPORT_SALES_PL', data: resolvePeriod(topic) };
+  }
+  if (/^sales(\s*summary)?/.test(topic)) {
+    return { action: 'REPORT_SALES_SUMMARY', data: resolvePeriod(topic) };
+  }
+  if (/^purchase(\s*summary)?/.test(topic) || /^purchases/.test(topic)) {
+    return { action: 'REPORT_PURCHASE_SUMMARY', data: resolvePeriod(topic) };
+  }
   if (/^(p&l|pl\b|profit)/.test(topic)) {
     return { action: 'REPORT_PL', data: resolvePeriod(topic) };
   }
@@ -675,7 +684,8 @@ function parseLedgerRequest(text) {
 }
 
 const REPORT_ACTIONS = new Set([
-  'REPORT_PL', 'REPORT_BALANCE_SHEET', 'REPORT_TRIAL_BALANCE', 'REPORT_STOCK',
+  'REPORT_PL', 'REPORT_SALES_PL', 'REPORT_SALES_SUMMARY', 'REPORT_PURCHASE_SUMMARY',
+  'REPORT_BALANCE_SHEET', 'REPORT_TRIAL_BALANCE', 'REPORT_STOCK',
   'REPORT_AGED_RECEIVABLES', 'REPORT_AGED_PAYABLES', 'REPORT_PENDING_ORDERS',
   'REPORT_PENDING_PURCHASE_ORDERS', 'REPORT_BALANCE', 'REPORT_LEDGER'
 ]);

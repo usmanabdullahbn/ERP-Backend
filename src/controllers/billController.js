@@ -249,7 +249,7 @@ async function postBill(billId, userId) {
       { account: ap._id, debit: 0, credit: bill.grandTotal, memo: `Bill ${bill.billNumber}` }
     ];
 
-    let stockValue = 0;
+    const stockByAccount = {};
     let expenseValue = 0;
     let discountTotal = 0;
     const stockItems = [];
@@ -260,7 +260,8 @@ async function postBill(billId, userId) {
       discountTotal = round2(discountTotal + lineDiscountAmount(item));
 
       if (product && product.type === 'STOCK') {
-        stockValue = round2(stockValue + base);
+        const acctId = String(product.inventoryAccount || inventoryAsset._id);
+        stockByAccount[acctId] = round2((stockByAccount[acctId] || 0) + base);
         stockItems.push(item);
       } else {
         expenseValue = round2(expenseValue + base);
@@ -270,8 +271,10 @@ async function postBill(billId, userId) {
       expenseValue = round2(expenseValue + discountTotal);
     }
 
-    if (stockValue > 0) {
-      lines.push({ account: inventoryAsset._id, debit: stockValue, credit: 0, memo: `Bill ${bill.billNumber}` });
+    for (const [acctId, val] of Object.entries(stockByAccount)) {
+      if (val > 0) {
+        lines.push({ account: acctId, debit: val, credit: 0, memo: `Bill ${bill.billNumber}` });
+      }
     }
     if (expenseValue > 0) {
       lines.push({ account: purchasesExpense._id, debit: expenseValue, credit: 0, memo: `Bill ${bill.billNumber}` });

@@ -312,10 +312,35 @@ async function postInvoice(invoiceId, userId) {
     const discountTotal = round2(invoice.items.reduce((s, it) => s + lineDiscountAmount(it), 0));
     const grossSubTotal = round2(invoice.subTotal + discountTotal);
 
+    // Preload products once so both revenue and COGS/inventory can honor per-product account overrides
+    const productCache = new Map();
+    for (const item of invoice.items) {
+      const pid = String(item.product);
+      if (!productCache.has(pid)) {
+        productCache.set(pid, await Product.findById(item.product));
+      }
+    }
+
+    const revByAccount = {};
+    for (const item of invoice.items) {
+      const product = productCache.get(String(item.product));
+      const revAcctId = String(product?.salesAccount || salesRevenue._id);
+      const grossLine = round2((item.quantity || 0) * (item.unitPrice || 0));
+      revByAccount[revAcctId] = round2((revByAccount[revAcctId] || 0) + grossLine);
+    }
+
     const lines = [
       { account: ar._id, debit: invoice.grandTotal, credit: 0, memo: `Invoice ${invoice.invoiceNumber}` },
-      { account: salesRevenue._id, debit: 0, credit: grossSubTotal, memo: `Invoice ${invoice.invoiceNumber}` }
     ];
+    for (const [revAcctId, revAmt] of Object.entries(revByAccount)) {
+      if (revAmt > 0) {
+        lines.push({ account: revAcctId, debit: 0, credit: revAmt, memo: `Invoice ${invoice.invoiceNumber}` });
+      }
+    }
+    // Fallback if invoice.items was empty
+    if (Object.keys(revByAccount).length === 0 && grossSubTotal > 0) {
+      lines.push({ account: salesRevenue._id, debit: 0, credit: grossSubTotal, memo: `Invoice ${invoice.invoiceNumber}` });
+    }
     if (discountTotal > 0) {
       const discountAllowed = await getOrCreateSystemAccount(SYS.DISCOUNT_ALLOWED, {
         name: 'Discount Allowed',
@@ -351,10 +376,11 @@ async function postInvoice(invoiceId, userId) {
       });
     }
 
-    // COGS + inventory reduction for stock items
-    let totalCost = 0;
+    // COGS + inventory reduction for stock items (grouped by per-product account overrides)
+    const cogsByAccount = {};
+    const invByAccount = {};
     for (const item of invoice.items) {
-      const product = await Product.findById(item.product);
+      const product = productCache.get(String(item.product));
       if (product && product.type === 'STOCK') {
         // If product.costPrice is not set, fall back to the most recent
         // incoming stock movement's unitCost so COGS can be posted.
@@ -364,7 +390,12 @@ async function postInvoice(invoiceId, userId) {
           if (lastIn) unitCost = lastIn.unitCost;
         }
         const cost = round2((unitCost || 0) * item.quantity);
-        totalCost += cost;
+        if (cost > 0) {
+          const cogsAcctId = String(product.cogsAccount || cogs._id);
+          const invAcctId = String(product.inventoryAccount || inventoryAsset._id);
+          cogsByAccount[cogsAcctId] = round2((cogsByAccount[cogsAcctId] || 0) + cost);
+          invByAccount[invAcctId] = round2((invByAccount[invAcctId] || 0) + cost);
+        }
         await recordMovement({
           product: item.product,
           warehouse: item.warehouse,
@@ -378,9 +409,11 @@ async function postInvoice(invoiceId, userId) {
         });
       }
     }
-    if (totalCost > 0) {
-      lines.push({ account: cogs._id, debit: totalCost, credit: 0, memo: `COGS ${invoice.invoiceNumber}` });
-      lines.push({ account: inventoryAsset._id, debit: 0, credit: totalCost, memo: `COGS ${invoice.invoiceNumber}` });
+    for (const [cogsAcctId, amt] of Object.entries(cogsByAccount)) {
+      if (amt > 0) lines.push({ account: cogsAcctId, debit: amt, credit: 0, memo: `COGS ${invoice.invoiceNumber}` });
+    }
+    for (const [invAcctId, amt] of Object.entries(invByAccount)) {
+      if (amt > 0) lines.push({ account: invAcctId, debit: 0, credit: amt, memo: `COGS ${invoice.invoiceNumber}` });
     }
 
     const entry = await postJournal({

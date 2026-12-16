@@ -29,6 +29,10 @@ const productSchema = new mongoose.Schema(
     taxRate: { type: Number, default: 0, min: 0 }, // percentage
     reorderLevel: { type: Number, default: 0, min: 0 },
     stockByWarehouse: { type: [stockLevelSchema], default: [] },
+    // Optional per-product GL account overrides (null = use system defaults 4000 / 5000 / 1200)
+    salesAccount: { type: mongoose.Schema.Types.ObjectId, ref: 'Account', default: null },
+    cogsAccount: { type: mongoose.Schema.Types.ObjectId, ref: 'Account', default: null },
+    inventoryAccount: { type: mongoose.Schema.Types.ObjectId, ref: 'Account', default: null },
     isActive: { type: Boolean, default: true }
   },
   { timestamps: true }

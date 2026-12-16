@@ -50,8 +50,11 @@ exports.adjustments = async (req, res, next) => {
 
 // Fields a product form may set. Stock levels are never taken from the
 // request — they only change through stock movements.
-const EDITABLE_FIELDS = ['sku', 'name', 'category', 'unit', 'altUnit', 'altUnitFactor', 'type', 'costPrice', 'salePrice', 'taxRate', 'reorderLevel', 'isActive'];
-const pickEditable = (body) => Object.fromEntries(EDITABLE_FIELDS.filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
+const EDITABLE_FIELDS = ['sku', 'name', 'category', 'unit', 'altUnit', 'altUnitFactor', 'type', 'costPrice', 'salePrice', 'taxRate', 'reorderLevel', 'salesAccount', 'cogsAccount', 'inventoryAccount', 'isActive'];
+const ACCOUNT_FIELDS = new Set(['salesAccount', 'cogsAccount', 'inventoryAccount']);
+const pickEditable = (body) => Object.fromEntries(
+  EDITABLE_FIELDS.filter((k) => body[k] !== undefined).map((k) => [k, ACCOUNT_FIELDS.has(k) && !body[k] ? null : body[k]])
+);
 
 exports.create = async (req, res, next) => {
   try {

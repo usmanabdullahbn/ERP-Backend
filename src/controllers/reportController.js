@@ -132,6 +132,11 @@ async function computeProfitAndLoss({ from, to } = {}) {
   let totalOtherIncome = 0;
   let totalOperatingExpenses = 0;
 
+  const tradingSalesRows = [];
+  const tradingCogsRows = [];
+  let tradingSales = 0;
+  let tradingCogs = 0;
+
   for (const a of accounts) {
     const t = totals[a._id.toString()] || { debit: 0, credit: 0 };
     if (a.type === 'INCOME') {
@@ -141,7 +146,10 @@ async function computeProfitAndLoss({ from, to } = {}) {
         income.push(row);
         totalIncome += amount;
       }
-      if (a.code === '4000' || a.subType === 'Operating Income') {
+      if (a.subType === 'Trading Income') {
+        tradingSalesRows.push(row);
+        tradingSales = round2(tradingSales + amount);
+      } else if (a.code === '4000' || a.subType === 'Operating Income') {
         salesRevenue.push(row);
         grossSales += amount;
       } else if (a.code === '4400') {
@@ -158,7 +166,10 @@ async function computeProfitAndLoss({ from, to } = {}) {
         expense.push(row);
         totalExpense += amount;
       }
-      if (a.code === '5700') {
+      if (a.subType === 'Trading COGS') {
+        tradingCogsRows.push(row);
+        tradingCogs = round2(tradingCogs + amount);
+      } else if (a.code === '5700') {
         salesDiscounts.push(row);
         totalSalesDiscounts += amount;
       } else if (a.code === '5000' || a.code === '5800' || a.code === '5900' || a.subType === 'COGS') {
@@ -210,6 +221,13 @@ async function computeProfitAndLoss({ from, to } = {}) {
     operatingProfit,
     otherIncome,
     totalOtherIncome,
+    tradingSummary: {
+      salesRows: tradingSalesRows,
+      cogsRows: tradingCogsRows,
+      sales: tradingSales,
+      cogs: tradingCogs,
+      netProfit: round2(tradingSales - tradingCogs)
+    },
     netProfit,
     netMarginPct
   };

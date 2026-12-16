@@ -22,8 +22,9 @@ function normalizeAllocations(allocations) {
   Journal for a receipt: the bank gets the cash, Discount Allowed gets any
   settlement discount, and AR is cleared by both together.
 */
-async function receiptJournalLines({ bank, amount, allocations, receiptNumber }) {
+async function receiptJournalLines({ bank, amount, allocations, receiptNumber, customerDoc }) {
   const ar = await getAccountByCode(SYS.ACCOUNTS_RECEIVABLE);
+  const arAccountId = customerDoc?.receivableAccount || ar._id;
   const discount = round2(allocations.reduce((s, a) => s + a.discount, 0));
   const lines = [
     { account: bank.account, debit: amount, credit: 0, memo: `Receipt ${receiptNumber}` }
@@ -38,7 +39,7 @@ async function receiptJournalLines({ bank, amount, allocations, receiptNumber })
     });
     lines.push({ account: discountAllowed._id, debit: discount, credit: 0, memo: `Discount on receipt ${receiptNumber}` });
   }
-  lines.push({ account: ar._id, debit: 0, credit: round2(amount + discount), memo: `Receipt ${receiptNumber}` });
+  lines.push({ account: arAccountId, debit: 0, credit: round2(amount + discount), memo: `Receipt ${receiptNumber}` });
   return lines;
 }
 
@@ -124,7 +125,7 @@ exports.create = async (req, res, next) => {
       if (!bank) throw httpError(400, 'Bank account not found.');
 
       const receiptNumber = await nextNumber('receipt', 'RCPT');
-      const lines = await receiptJournalLines({ bank, amount, allocations, receiptNumber });
+      const lines = await receiptJournalLines({ bank, amount, allocations, receiptNumber, customerDoc });
 
       const entry = await postJournal({
         date: date || new Date(),
@@ -191,7 +192,7 @@ exports.update = async (req, res, next) => {
       let lines;
       try {
         await assertAllocationsValid(allocations);
-        lines = await receiptJournalLines({ bank, amount, allocations, receiptNumber: receipt.receiptNumber });
+        lines = await receiptJournalLines({ bank, amount, allocations, receiptNumber: receipt.receiptNumber, customerDoc });
       } catch (validationErr) {
         // Re-apply the old allocations we just reversed so we don't leave the
         // invoices in a partially-reversed state if the new ones are rejected.

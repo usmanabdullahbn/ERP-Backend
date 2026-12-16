@@ -304,6 +304,8 @@ async function postInvoice(invoiceId, userId) {
   const startedAt = new Date();
   try {
     const ar = await getAccountByCode(SYS.ACCOUNTS_RECEIVABLE);
+    const customerDoc = await Customer.findById(invoice.customer);
+    const arAccountId = customerDoc?.receivableAccount || ar._id;
     const salesRevenue = await getAccountByCode(SYS.SALES_REVENUE);
     const salesTaxPayable = await getAccountByCode(SYS.SALES_TAX_PAYABLE);
     const inventoryAsset = await getAccountByCode(SYS.INVENTORY_ASSET);
@@ -330,7 +332,7 @@ async function postInvoice(invoiceId, userId) {
     }
 
     const lines = [
-      { account: ar._id, debit: invoice.grandTotal, credit: 0, memo: `Invoice ${invoice.invoiceNumber}` },
+      { account: arAccountId, debit: invoice.grandTotal, credit: 0, memo: `Invoice ${invoice.invoiceNumber}` },
     ];
     for (const [revAcctId, revAmt] of Object.entries(revByAccount)) {
       if (revAmt > 0) {

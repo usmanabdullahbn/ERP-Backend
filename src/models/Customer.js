@@ -11,6 +11,8 @@ const customerSchema = new mongoose.Schema(
     discountRate: { type: Number, default: 0, min: 0, max: 100 },
     openingBalance: { type: Number, default: 0 },
     creditLimit: { type: Number, default: 0 },
+    // Optional AR account override (null = default 1100 Accounts Receivable)
+    receivableAccount: { type: mongoose.Schema.Types.ObjectId, ref: 'Account', default: null },
     isActive: { type: Boolean, default: true }
   },
   { timestamps: true }

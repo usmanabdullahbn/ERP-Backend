@@ -124,9 +124,12 @@ exports.statement = async (req, res, next) => {
 
 exports.create = async (req, res, next) => {
   try {
-    let { code, name, email, phone, address, taxNumber, discountRate, openingBalance, creditLimit } = req.body;
+    let { code, name, email, phone, address, taxNumber, discountRate, openingBalance, creditLimit, receivableAccount } = req.body;
     if (!code) code = await nextNumber('customer', 'CUST', 4);
-    const customer = await Customer.create({ code, name, email, phone, address, taxNumber, discountRate, openingBalance, creditLimit });
+    const customer = await Customer.create({
+      code, name, email, phone, address, taxNumber, discountRate, openingBalance, creditLimit,
+      receivableAccount: receivableAccount || null
+    });
     res.status(201).json(customer);
   } catch (err) {
     next(err);
@@ -135,7 +138,9 @@ exports.create = async (req, res, next) => {
 
 exports.update = async (req, res, next) => {
   try {
-    const customer = await Customer.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
+    const body = { ...req.body };
+    if (body.receivableAccount === '') body.receivableAccount = null;
+    const customer = await Customer.findByIdAndUpdate(req.params.id, body, { new: true, runValidators: true });
     if (!customer) return res.status(404).json({ message: 'Customer not found.' });
     res.json(customer);
   } catch (err) {

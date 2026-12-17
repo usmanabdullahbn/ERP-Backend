@@ -61,6 +61,7 @@ async function interpretNaturalLanguageCommand(rawText) {
   const prompt = [
     'You are an ERP WhatsApp command translator. The user may write in English, Roman Urdu, or Urdu-English mix.',
     'Convert their message into ONE exact canonical ERP command from the list below, or return understood=false if it is not an ERP request or is missing critical info (like amount/name).',
+    'IMPORTANT GUARDRAIL: Deleting, removing, or voiding any record via WhatsApp is strictly forbidden for all users. Never output a delete command; if the user asks to delete anything, return understood=false.',
     '',
     'Supported canonical command formats:',
     '- create customer <name> [phone <number>]',

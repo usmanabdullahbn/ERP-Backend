@@ -15,6 +15,7 @@ const StockMovement = require('../models/StockMovement');
 const Warehouse = require('../models/Warehouse');
 const Assembly = require('../models/Assembly');
 const ProjectSettlement = require('../models/ProjectSettlement');
+require('../models/User');
 const { round2 } = require('../services/ledgerService');
 
 /*
@@ -2147,6 +2148,208 @@ exports.agedPayables = async (req, res, next) => {
   }
 };
 
+const ACTIVE_DOC_STATUSES = new Set(['POSTED', 'PARTIALLY_PAID', 'PAID']);
+
+function buildRegisterResult(docs, { partyField, numberField, priceField }) {
+  const summary = {
+    totalCount: docs.length,
+    activeCount: 0,
+    draftCount: 0,
+    voidCount: 0,
+    paidCount: 0,
+    partialCount: 0,
+    postedUnpaidCount: 0,
+    activeQuantity: 0,
+    activeGross: 0,
+    activeDiscount: 0,
+    activeNet: 0,
+    activeTax: 0,
+    activeGrandTotal: 0,
+    activePaid: 0,
+    activeBalanceDue: 0,
+    draftGrandTotal: 0,
+    voidGrandTotal: 0,
+    allGrandTotal: 0
+  };
+
+  const rows = docs.map((doc) => {
+    let docQty = 0;
+    let docGross = 0;
+    let docDiscount = 0;
+
+    const items = (doc.items || []).map((it) => {
+      const qty = Number(it.quantity || 0);
+      const rate = Number(it[priceField] || 0);
+      const discRate = Number(it.discountRate || 0);
+      const taxRate = Number(it.taxRate || 0);
+      const gross = round2(qty * rate);
+      const disc = round2((gross * discRate) / 100);
+      const net = round2(gross - disc);
+      const tax = round2((net * taxRate) / 100);
+      const lineTotal = round2(it.lineTotal != null ? it.lineTotal : net + tax);
+
+      docQty = round2(docQty + qty);
+      docGross = round2(docGross + gross);
+      docDiscount = round2(docDiscount + disc);
+
+      return {
+        sku: it.product?.sku || '',
+        productName: it.product?.name || it.description || 'Unknown item',
+        unit: it.product?.unit || '',
+        warehouseName: it.warehouse?.name || '',
+        quantity: qty,
+        [priceField]: rate,
+        grossAmount: gross,
+        discountRate: discRate,
+        discount: disc,
+        netAmount: net,
+        taxRate,
+        tax,
+        lineTotal
+      };
+    });
+
+    const status = doc.status || 'DRAFT';
+    const isActive = ACTIVE_DOC_STATUSES.has(status);
+    const netAmount = round2(doc.subTotal != null ? doc.subTotal : docGross - docDiscount);
+    const tax = round2(doc.taxTotal || 0);
+    const roundOff = round2(doc.roundOff || 0);
+    const grandTotal = round2(doc.grandTotal || 0);
+    const amountPaid = isActive ? round2(doc.amountPaid || 0) : 0;
+    const balanceDue = isActive ? Math.max(0, round2(grandTotal - amountPaid)) : 0;
+
+    summary.allGrandTotal = round2(summary.allGrandTotal + grandTotal);
+    if (isActive) {
+      summary.activeCount += 1;
+      if (status === 'PAID') summary.paidCount += 1;
+      else if (status === 'PARTIALLY_PAID') summary.partialCount += 1;
+      else summary.postedUnpaidCount += 1;
+
+      summary.activeQuantity = round2(summary.activeQuantity + docQty);
+      summary.activeGross = round2(summary.activeGross + docGross);
+      summary.activeDiscount = round2(summary.activeDiscount + docDiscount);
+      summary.activeNet = round2(summary.activeNet + netAmount);
+      summary.activeTax = round2(summary.activeTax + tax);
+      summary.activeGrandTotal = round2(summary.activeGrandTotal + grandTotal);
+      summary.activePaid = round2(summary.activePaid + amountPaid);
+      summary.activeBalanceDue = round2(summary.activeBalanceDue + balanceDue);
+    } else if (status === 'VOID') {
+      summary.voidCount += 1;
+      summary.voidGrandTotal = round2(summary.voidGrandTotal + grandTotal);
+    } else {
+      summary.draftCount += 1;
+      summary.draftGrandTotal = round2(summary.draftGrandTotal + grandTotal);
+    }
+
+    const party = doc[partyField];
+    return {
+      _id: doc._id,
+      [numberField]: doc[numberField],
+      date: doc.date,
+      dueDate: doc.dueDate || null,
+      docRef: doc.docRef || '',
+      paymentTerms: doc.paymentTerms || '',
+      partyId: party?._id || null,
+      partyName: party?.name || 'Unknown',
+      partyCode: party?.code || '',
+      status,
+      jvId: doc.journalEntry?._id || null,
+      jvNumber: doc.journalEntry?.entryNumber || '',
+      createdByName: doc.createdBy?.name || '',
+      notes: doc.notes || '',
+      itemCount: items.length,
+      quantity: docQty,
+      grossAmount: docGross,
+      discount: docDiscount,
+      netAmount,
+      tax,
+      roundOff,
+      grandTotal,
+      amountPaid,
+      balanceDue,
+      items
+    };
+  });
+
+  return { summary, rows };
+}
+
+async function computeInvoiceRegister({ from, to, customerId, status } = {}) {
+  const filter = {};
+  if (from || to) {
+    filter.date = {};
+    if (from) filter.date.$gte = startOfDay(from);
+    if (to) filter.date.$lte = endOfDay(to);
+  }
+  const customerIds = parseIdList(customerId);
+  if (customerIds) filter.customer = { $in: customerIds };
+  if (status) {
+    const statuses = String(status).split(',').map((s) => s.trim()).filter(Boolean);
+    if (statuses.length) filter.status = { $in: statuses };
+  }
+
+  const invoices = await Invoice.find(filter)
+    .populate('customer', 'name code')
+    .populate('journalEntry', 'entryNumber')
+    .populate('createdBy', 'name email')
+    .populate('items.product', 'name sku unit category')
+    .populate('items.warehouse', 'name code')
+    .sort({ date: -1, invoiceNumber: -1 });
+
+  return buildRegisterResult(invoices, {
+    partyField: 'customer',
+    numberField: 'invoiceNumber',
+    priceField: 'unitPrice'
+  });
+}
+
+async function computeBillRegister({ from, to, supplierId, status } = {}) {
+  const filter = {};
+  if (from || to) {
+    filter.date = {};
+    if (from) filter.date.$gte = startOfDay(from);
+    if (to) filter.date.$lte = endOfDay(to);
+  }
+  const supplierIds = parseIdList(supplierId);
+  if (supplierIds) filter.supplier = { $in: supplierIds };
+  if (status) {
+    const statuses = String(status).split(',').map((s) => s.trim()).filter(Boolean);
+    if (statuses.length) filter.status = { $in: statuses };
+  }
+
+  const bills = await Bill.find(filter)
+    .populate('supplier', 'name code')
+    .populate('journalEntry', 'entryNumber')
+    .populate('createdBy', 'name email')
+    .populate('items.product', 'name sku unit category')
+    .populate('items.warehouse', 'name code')
+    .sort({ date: -1, billNumber: -1 });
+
+  return buildRegisterResult(bills, {
+    partyField: 'supplier',
+    numberField: 'billNumber',
+    priceField: 'unitCost'
+  });
+}
+
+exports.invoiceRegister = async (req, res, next) => {
+  try {
+    const { from, to, customerId, status } = req.query;
+    res.json(await computeInvoiceRegister({ from, to, customerId, status }));
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.billRegister = async (req, res, next) => {
+  try {
+    const { from, to, supplierId, status } = req.query;
+    res.json(await computeBillRegister({ from, to, supplierId, status }));
+  } catch (err) {
+    next(err);
+  }
+};
+
 /*
   Pure compute functions, exported alongside the HTTP handlers above so the
   WhatsApp bot can pull the same numbers without an internal HTTP round-trip
@@ -2157,6 +2360,8 @@ exports.computeProfitAndLoss = computeProfitAndLoss;
 exports.computeSalesProfitLoss = computeSalesProfitLoss;
 exports.computeSalesSummary = computeSalesSummary;
 exports.computePurchaseSummary = computePurchaseSummary;
+exports.computeInvoiceRegister = computeInvoiceRegister;
+exports.computeBillRegister = computeBillRegister;
 exports.computeBalanceSheet = computeBalanceSheet;
 exports.computeStockSummary = computeStockSummary;
 exports.computePendingOrders = computePendingOrders;

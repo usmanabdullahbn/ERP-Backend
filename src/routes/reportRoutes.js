@@ -11,6 +11,8 @@ router.get('/profit-and-loss', ctrl.profitAndLoss);
 router.get('/sales-profit-loss', ctrl.salesProfitLoss);
 router.get('/sales-summary', ctrl.salesSummary);
 router.get('/purchase-summary', ctrl.purchaseSummary);
+router.get('/invoice-register', ctrl.invoiceRegister);
+router.get('/bill-register', ctrl.billRegister);
 router.get('/balance-sheet', ctrl.balanceSheet);
 router.get('/stock-summary', ctrl.stockSummary);
 router.get('/item-activity', ctrl.itemActivity);

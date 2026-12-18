@@ -43,6 +43,8 @@ const {
   computeSalesProfitLoss,
   computeSalesSummary,
   computePurchaseSummary,
+  computeInvoiceRegister,
+  computeBillRegister,
   computeBalanceSheet,
   computeTrialBalance,
   computeStockSummary,
@@ -869,6 +871,14 @@ async function dispatchLine(waUser, command, rawText, { skipAiFallback = false }
 
   if (command.action === 'REPORT_PURCHASE_SUMMARY') {
     await handleReportPurchaseSummary(waUser, command.data);
+  }
+
+  if (command.action === 'REPORT_INVOICE_REGISTER') {
+    await handleReportInvoiceRegister(waUser, command.data);
+  }
+
+  if (command.action === 'REPORT_BILL_REGISTER') {
+    await handleReportBillRegister(waUser, command.data);
   }
 
   if (command.action === 'REPORT_BALANCE_SHEET') {
@@ -3248,4 +3258,98 @@ async function handlePendingAiCommandConfirmation(waUser, text) {
   }
 
   await sendWhatsAppMessage(waUser.phoneNumber, 'Please reply *YES* to execute, or *NO* to cancel.');
+}
+
+async function handleReportInvoiceRegister(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeInvoiceRegister({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📋 *Sales Invoice Register*\n${range}\n\n` +
+    `Total Documents: ${s.totalCount || 0} (${s.activeCount || 0} Active · ${s.draftCount || 0} Draft · ${s.voidCount || 0} Void)\n` +
+    `Active Sales Total: *${fmt(s.activeGrandTotal || 0)}*\n` +
+    `Received: ${fmt(s.activePaid || 0)} | Balance Due: ${fmt(s.activeBalanceDue || 0)}\n` +
+    `Draft Value: ${fmt(s.draftGrandTotal || 0)} | Void Value: ${fmt(s.voidGrandTotal || 0)}`;
+
+  const spec = {
+    title: 'Sales Invoice Register',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Total Documents: ${s.totalCount || 0} (${s.activeCount || 0} Active, ${s.draftCount || 0} Draft, ${s.voidCount || 0} Void)`,
+          `Active Sales Total: ${fmt(s.activeGrandTotal || 0)} | Received: ${fmt(s.activePaid || 0)} | Balance Due: ${fmt(s.activeBalanceDue || 0)}`,
+          `Draft Total: ${fmt(s.draftGrandTotal || 0)} | Void Total: ${fmt(s.voidGrandTotal || 0)}`
+        ]
+      },
+      result.rows?.length
+        ? {
+            heading: 'All Sales Invoices',
+            columns: ['Date', 'Invoice #', 'Customer', 'Status', 'JV #', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.rows.map((r) => [
+              humanDate(r.date),
+              r.invoiceNumber,
+              r.partyName,
+              r.status,
+              r.jvNumber || '—',
+              fmt(r.grandTotal),
+              fmt(r.amountPaid),
+              fmt(r.balanceDue)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
+}
+
+async function handleReportBillRegister(waUser, data) {
+  if (!(await requireReportPermission(waUser))) return;
+
+  const result = await computeBillRegister({ from: data.from, to: data.to });
+  const s = result.summary || {};
+  const range = periodLabel(data);
+
+  const textBody =
+    `📋 *Purchase Bill Register*\n${range}\n\n` +
+    `Total Documents: ${s.totalCount || 0} (${s.activeCount || 0} Active · ${s.draftCount || 0} Draft · ${s.voidCount || 0} Void)\n` +
+    `Active Purchases Total: *${fmt(s.activeGrandTotal || 0)}*\n` +
+    `Paid: ${fmt(s.activePaid || 0)} | Balance Due: ${fmt(s.activeBalanceDue || 0)}\n` +
+    `Draft Value: ${fmt(s.draftGrandTotal || 0)} | Void Value: ${fmt(s.voidGrandTotal || 0)}`;
+
+  const spec = {
+    title: 'Purchase Bill Register',
+    subtitle: range,
+    sections: [
+      {
+        lines: [
+          `Total Documents: ${s.totalCount || 0} (${s.activeCount || 0} Active, ${s.draftCount || 0} Draft, ${s.voidCount || 0} Void)`,
+          `Active Purchases Total: ${fmt(s.activeGrandTotal || 0)} | Paid: ${fmt(s.activePaid || 0)} | Balance Due: ${fmt(s.activeBalanceDue || 0)}`,
+          `Draft Total: ${fmt(s.draftGrandTotal || 0)} | Void Total: ${fmt(s.voidGrandTotal || 0)}`
+        ]
+      },
+      result.rows?.length
+        ? {
+            heading: 'All Purchase Bills',
+            columns: ['Date', 'Bill #', 'Supplier', 'Status', 'JV #', 'Grand Total', 'Paid', 'Balance Due'],
+            rows: result.rows.map((r) => [
+              humanDate(r.date),
+              r.billNumber,
+              r.partyName,
+              r.status,
+              r.jvNumber || '—',
+              fmt(r.grandTotal),
+              fmt(r.amountPaid),
+              fmt(r.balanceDue)
+            ])
+          }
+        : null
+    ].filter(Boolean)
+  };
+
+  await deliverReport(waUser, data.format, spec, textBody);
 }

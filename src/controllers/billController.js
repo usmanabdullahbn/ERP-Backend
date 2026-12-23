@@ -3,6 +3,7 @@ const Product = require('../models/Product');
 const Supplier = require('../models/Supplier');
 const Warehouse = require('../models/Warehouse');
 const Payment = require('../models/Payment');
+const DebitNote = require('../models/DebitNote');
 const PurchaseOrder = require('../models/PurchaseOrder');
 const { nextNumber } = require('../services/numberSequence');
 const { postJournal, reverseJournal, round2, roundedTotal } = require('../services/ledgerService');
@@ -166,6 +167,9 @@ exports.update = async (req, res, next) => {
       if (bill.status === 'POSTING') throw httpError(400, 'Bill is currently being posted. Try again shortly.');
       if (await Payment.exists({ 'allocations.bill': bill._id })) {
         throw httpError(400, 'This bill has payments allocated to it. Delete those payments first.');
+      }
+      if (await DebitNote.exists({ status: { $ne: 'VOID' }, 'allocations.bill': bill._id })) {
+        throw httpError(400, 'This bill has a debit note applied to it. Unapply or void the debit note first.');
       }
 
       // Validate the new content before touching the posted stock and journal,
@@ -364,7 +368,7 @@ exports.void = async (req, res, next) => {
       if (bill.status === 'VOID') throw httpError(400, 'This bill has already been voided.');
       if (bill.status === 'DRAFT') throw httpError(400, 'Draft bills have nothing to void — delete them instead.');
       if (bill.status === 'POSTING') throw httpError(400, 'Bill is currently being posted. Try again shortly.');
-      if (bill.amountPaid > 0) throw httpError(400, 'Cannot void a bill that has payments allocated to it.');
+      if (bill.amountPaid > 0) throw httpError(400, 'Cannot void a bill that has payments or debit notes applied to it.');
 
       // Remove the stock that was added when the bill was posted. If it's
       // since been sold, this fails with an insufficient-stock error and the
@@ -394,6 +398,9 @@ exports.remove = async (req, res, next) => {
       if (bill.status === 'POSTING') throw httpError(400, 'Bill is currently being posted. Try again shortly.');
       if (await Payment.exists({ 'allocations.bill': bill._id })) {
         throw httpError(400, 'This bill has payments allocated to it. Delete those payments first.');
+      }
+      if (await DebitNote.exists({ status: { $ne: 'VOID' }, 'allocations.bill': bill._id })) {
+        throw httpError(400, 'This bill has a debit note applied to it. Unapply or void the debit note first.');
       }
 
       // For posted bills (including paid ones), reverse journal and stock entries before deleting

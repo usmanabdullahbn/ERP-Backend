@@ -1,5 +1,6 @@
 const Customer = require('../models/Customer');
 const Invoice = require('../models/Invoice');
+const CreditNote = require('../models/CreditNote');
 const Receipt = require('../models/Receipt');
 const ProjectSettlement = require('../models/ProjectSettlement');
 const { nextNumber } = require('../services/numberSequence');
@@ -40,6 +41,7 @@ exports.statement = async (req, res, next) => {
     if (toDate) toDate.setHours(23, 59, 59, 999);
 
     const invoices = await Invoice.find({ customer: customer._id, status: { $nin: ['DRAFT', 'VOID'] } }).sort({ date: 1 });
+    const creditNotes = await CreditNote.find({ customer: customer._id, status: { $nin: ['DRAFT', 'POSTING', 'VOID'] } }).sort({ date: 1 });
     const receipts = await Receipt.find({ customer: customer._id }).sort({ date: 1 });
     const customerInvoiceIds = invoices.map((i) => i._id);
     const customerInvoiceIdSet = new Set(customerInvoiceIds.map(String));
@@ -80,6 +82,13 @@ exports.statement = async (req, res, next) => {
 
     const allEntries = [
       ...invoices.map((i) => ({ date: i.date, type: 'Invoice', ref: i.invoiceNumber, debit: i.grandTotal, credit: 0 })),
+      ...creditNotes.map((cn) => ({
+        date: cn.date,
+        type: cn.returnStock ? 'Sales Return' : 'Credit Note',
+        ref: cn.creditNoteNumber,
+        debit: 0,
+        credit: cn.grandTotal
+      })),
       ...receipts.flatMap((r) => {
         const discount = (r.allocations || []).reduce((s, a) => s + (a.discount || 0), 0);
         return [
@@ -150,9 +159,13 @@ exports.update = async (req, res, next) => {
 
 exports.remove = async (req, res, next) => {
   try {
-    const hasInvoices = await Invoice.exists({ customer: req.params.id });
-    if (hasInvoices) {
-      return res.status(400).json({ message: 'Cannot delete a customer with existing invoices. Deactivate instead.' });
+    const [hasInvoices, hasCredits, hasReceipts] = await Promise.all([
+      Invoice.exists({ customer: req.params.id }),
+      CreditNote.exists({ customer: req.params.id }),
+      Receipt.exists({ customer: req.params.id })
+    ]);
+    if (hasInvoices || hasCredits || hasReceipts) {
+      return res.status(400).json({ message: 'Cannot delete a customer with existing invoices, credit notes, or receipts. Deactivate instead.' });
     }
     const customer = await Customer.findByIdAndDelete(req.params.id);
     if (!customer) return res.status(404).json({ message: 'Customer not found.' });

@@ -9,6 +9,7 @@ const StockMovement = require('../models/StockMovement');
 const { getAccountByCode, getOrCreateSystemAccount } = require('../utils/getAccount');
 const SYS = require('../utils/systemAccounts');
 const Receipt = require('../models/Receipt');
+const CreditNote = require('../models/CreditNote');
 const Order = require('../models/Order');
 const { withTransaction, httpError } = require('../services/transaction');
 const { isAdminRequest } = require('../middleware/rbac');
@@ -221,6 +222,9 @@ exports.update = async (req, res, next) => {
       if (invoice.status === 'POSTING') throw httpError(400, 'Invoice is currently being posted. Try again shortly.');
       if (await Receipt.exists({ 'allocations.invoice': invoice._id })) {
         throw httpError(400, 'This invoice has receipts allocated to it. Delete those receipts first.');
+      }
+      if (await CreditNote.exists({ status: { $ne: 'VOID' }, 'allocations.invoice': invoice._id })) {
+        throw httpError(400, 'This invoice has a credit note applied to it. Unapply or void the credit note first.');
       }
 
       // Validate the new content before touching the posted stock and journal,
@@ -450,7 +454,7 @@ exports.void = async (req, res, next) => {
       if (invoice.status === 'VOID') throw httpError(400, 'This invoice has already been voided.');
       if (invoice.status === 'DRAFT') throw httpError(400, 'Draft invoices have nothing to void — delete them instead.');
       if (invoice.status === 'POSTING') throw httpError(400, 'Invoice is currently being posted. Try again shortly.');
-      if (invoice.amountPaid > 0) throw httpError(400, 'Cannot void an invoice that has receipts allocated to it.');
+      if (invoice.amountPaid > 0) throw httpError(400, 'Cannot void an invoice that has receipts or credit notes applied to it.');
 
       // Return the stock that was deducted when the invoice was posted.
       await returnInvoiceStock(invoice, req.user._id, `Void of invoice ${invoice.invoiceNumber}`);
@@ -478,6 +482,9 @@ exports.remove = async (req, res, next) => {
       if (invoice.status === 'POSTING') throw httpError(400, 'Invoice is currently being posted. Try again shortly.');
       if (await Receipt.exists({ 'allocations.invoice': invoice._id })) {
         throw httpError(400, 'This invoice has receipts allocated to it. Delete those receipts first.');
+      }
+      if (await CreditNote.exists({ status: { $ne: 'VOID' }, 'allocations.invoice': invoice._id })) {
+        throw httpError(400, 'This invoice has a credit note applied to it. Unapply or void the credit note first.');
       }
 
       // For posted invoices (including paid ones), reverse journal and stock entries before deleting

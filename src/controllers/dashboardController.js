@@ -1,5 +1,7 @@
 const Invoice = require('../models/Invoice');
+const CreditNote = require('../models/CreditNote');
 const Bill = require('../models/Bill');
+const DebitNote = require('../models/DebitNote');
 const Product = require('../models/Product');
 const BankAccount = require('../models/BankAccount');
 const JournalEntry = require('../models/JournalEntry');
@@ -9,20 +11,38 @@ exports.summary = async (req, res, next) => {
   try {
     // Only documents that are live in the books — not drafts, voids or ones mid-posting.
     const LIVE = { status: { $in: ['POSTED', 'PARTIALLY_PAID', 'PAID'] } };
-    const [invoices, bills, products, banks] = await Promise.all([
+    const LIVE_NOTES = { status: { $in: ['POSTED', 'PARTIALLY_APPLIED', 'APPLIED'] } };
+    const [invoices, bills, creditNotes, debitNotes, products, banks] = await Promise.all([
       Invoice.find(LIVE),
       Bill.find(LIVE),
+      CreditNote.find(LIVE_NOTES),
+      DebitNote.find(LIVE_NOTES),
       Product.find({ type: 'STOCK' }),
       BankAccount.find()
     ]);
 
-    const totalReceivable = round2(invoices.reduce((s, i) => s + (i.grandTotal - i.amountPaid), 0));
-    const totalPayable = round2(bills.reduce((s, b) => s + (b.grandTotal - b.amountPaid), 0));
-    const totalSales30d = round2(
-      invoices
-        .filter((i) => Date.now() - new Date(i.date).getTime() <= 30 * 86400000)
-        .reduce((s, i) => s + i.grandTotal, 0)
+    const unappliedCustomerCredits = creditNotes.reduce(
+      (s, cn) => s + Math.max(0, (cn.grandTotal || 0) - (cn.amountApplied || 0)),
+      0
     );
+    const unappliedSupplierDebits = debitNotes.reduce(
+      (s, dn) => s + Math.max(0, (dn.grandTotal || 0) - (dn.amountApplied || 0)),
+      0
+    );
+
+    const totalReceivable = round2(
+      invoices.reduce((s, i) => s + (i.grandTotal - i.amountPaid), 0) - unappliedCustomerCredits
+    );
+    const totalPayable = round2(
+      bills.reduce((s, b) => s + (b.grandTotal - b.amountPaid), 0) - unappliedSupplierDebits
+    );
+    const sales30dGross = invoices
+      .filter((i) => Date.now() - new Date(i.date).getTime() <= 30 * 86400000)
+      .reduce((s, i) => s + i.grandTotal, 0);
+    const returns30d = creditNotes
+      .filter((cn) => Date.now() - new Date(cn.date).getTime() <= 30 * 86400000)
+      .reduce((s, cn) => s + cn.grandTotal, 0);
+    const totalSales30d = round2(sales30dGross - returns30d);
     const totalStockValue = round2(
       products.reduce((s, p) => s + p.stockByWarehouse.reduce((s2, w) => s2 + w.quantity, 0) * (p.costPrice || 0), 0)
     );
@@ -51,13 +71,19 @@ exports.summary = async (req, res, next) => {
       months.push({ year: d.getFullYear(), month: d.getMonth(), label: d.toLocaleString('default', { month: 'short' }) });
     }
     const salesTrend = months.map(({ year, month, label }) => {
-      const total = invoices
+      const grossMonth = invoices
         .filter((i) => {
           const dt = new Date(i.date);
           return dt.getFullYear() === year && dt.getMonth() === month;
         })
         .reduce((s, i) => s + i.grandTotal, 0);
-      return { label, total: round2(total) };
+      const returnsMonth = creditNotes
+        .filter((cn) => {
+          const dt = new Date(cn.date);
+          return dt.getFullYear() === year && dt.getMonth() === month;
+        })
+        .reduce((s, cn) => s + cn.grandTotal, 0);
+      return { label, total: round2(grossMonth - returnsMonth) };
     });
 
     res.json({

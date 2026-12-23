@@ -1,6 +1,10 @@
 const Product = require('../models/Product');
 const StockMovement = require('../models/StockMovement');
 const Warehouse = require('../models/Warehouse');
+const Invoice = require('../models/Invoice');
+const Bill = require('../models/Bill');
+const CreditNote = require('../models/CreditNote');
+const DebitNote = require('../models/DebitNote');
 const { nextNumber } = require('../services/numberSequence');
 const { moveStockWithJournal } = require('../services/stockAccounting');
 const { withTransaction, httpError } = require('../services/transaction');
@@ -155,9 +159,15 @@ exports.adjustStock = async (req, res, next) => {
 
 exports.remove = async (req, res, next) => {
   try {
-    const hasMovements = await StockMovement.exists({ product: req.params.id });
-    if (hasMovements) {
-      return res.status(400).json({ message: 'Cannot delete a product with stock history. Deactivate instead.' });
+    const [hasMovements, hasInvoices, hasBills, hasCredits, hasDebits] = await Promise.all([
+      StockMovement.exists({ product: req.params.id }),
+      Invoice.exists({ 'items.product': req.params.id }),
+      Bill.exists({ 'items.product': req.params.id }),
+      CreditNote.exists({ 'items.product': req.params.id }),
+      DebitNote.exists({ 'items.product': req.params.id })
+    ]);
+    if (hasMovements || hasInvoices || hasBills || hasCredits || hasDebits) {
+      return res.status(400).json({ message: 'Cannot delete a product with transaction or stock history. Deactivate instead.' });
     }
     const product = await Product.findByIdAndDelete(req.params.id);
     if (!product) return res.status(404).json({ message: 'Product not found.' });

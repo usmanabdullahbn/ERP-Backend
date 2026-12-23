@@ -1,5 +1,6 @@
 const Supplier = require('../models/Supplier');
 const Bill = require('../models/Bill');
+const DebitNote = require('../models/DebitNote');
 const Payment = require('../models/Payment');
 const { nextNumber } = require('../services/numberSequence');
 
@@ -38,10 +39,18 @@ exports.statement = async (req, res, next) => {
     if (toDate) toDate.setHours(23, 59, 59, 999);
 
     const bills = await Bill.find({ supplier: supplier._id, status: { $nin: ['DRAFT', 'VOID'] } }).sort({ date: 1 });
+    const debitNotes = await DebitNote.find({ supplier: supplier._id, status: { $nin: ['DRAFT', 'POSTING', 'VOID'] } }).sort({ date: 1 });
     const payments = await Payment.find({ supplier: supplier._id }).sort({ date: 1 });
 
     const allEntries = [
       ...bills.map((b) => ({ date: b.date, type: 'Bill', ref: b.billNumber, debit: 0, credit: b.grandTotal })),
+      ...debitNotes.map((dn) => ({
+        date: dn.date,
+        type: dn.returnStock ? 'Purchase Return' : 'Debit Note',
+        ref: dn.debitNoteNumber,
+        debit: dn.grandTotal,
+        credit: 0
+      })),
       ...payments.flatMap((p) => {
         const discount = (p.allocations || []).reduce((s, a) => s + (a.discount || 0), 0);
         return [
@@ -99,9 +108,13 @@ exports.update = async (req, res, next) => {
 
 exports.remove = async (req, res, next) => {
   try {
-    const hasBills = await Bill.exists({ supplier: req.params.id });
-    if (hasBills) {
-      return res.status(400).json({ message: 'Cannot delete a supplier with existing bills. Deactivate instead.' });
+    const [hasBills, hasDebits, hasPayments] = await Promise.all([
+      Bill.exists({ supplier: req.params.id }),
+      DebitNote.exists({ supplier: req.params.id }),
+      Payment.exists({ supplier: req.params.id })
+    ]);
+    if (hasBills || hasDebits || hasPayments) {
+      return res.status(400).json({ message: 'Cannot delete a supplier with existing bills, debit notes, or payments. Deactivate instead.' });
     }
     const supplier = await Supplier.findByIdAndDelete(req.params.id);
     if (!supplier) return res.status(404).json({ message: 'Supplier not found.' });

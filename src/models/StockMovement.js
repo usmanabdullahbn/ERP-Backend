@@ -13,7 +13,21 @@ const stockMovementSchema = new mongoose.Schema(
     unitCost: { type: Number, default: 0 },
     sourceType: {
       type: String,
-      enum: ['INVOICE', 'BILL', 'INVOICE_VOID', 'BILL_VOID', 'ADJUSTMENT', 'OPENING_STOCK', 'TRANSFER', 'ASSEMBLY', 'ASSEMBLY_VOID'],
+      enum: [
+        'INVOICE',
+        'BILL',
+        'INVOICE_VOID',
+        'BILL_VOID',
+        'CREDIT_NOTE',
+        'CREDIT_NOTE_VOID',
+        'DEBIT_NOTE',
+        'DEBIT_NOTE_VOID',
+        'ADJUSTMENT',
+        'OPENING_STOCK',
+        'TRANSFER',
+        'ASSEMBLY',
+        'ASSEMBLY_VOID'
+      ],
       required: true
     },
     sourceId: { type: mongoose.Schema.Types.ObjectId, default: null },

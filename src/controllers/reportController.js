@@ -2,7 +2,9 @@ const Account = require('../models/Account');
 const JournalEntry = require('../models/JournalEntry');
 const Product = require('../models/Product');
 const Invoice = require('../models/Invoice');
+const CreditNote = require('../models/CreditNote');
 const Bill = require('../models/Bill');
+const DebitNote = require('../models/DebitNote');
 const Receipt = require('../models/Receipt');
 const Payment = require('../models/Payment');
 const Customer = require('../models/Customer');
@@ -153,7 +155,7 @@ async function computeProfitAndLoss({ from, to } = {}) {
       } else if (a.code === '4000' || a.subType === 'Operating Income') {
         salesRevenue.push(row);
         grossSales += amount;
-      } else if (a.code === '4400') {
+      } else if (a.code === '4400' || a.code === '4450' || a.subType === 'Purchase Return') {
         purchaseDiscounts.push(row);
         totalPurchaseDiscounts += amount;
       } else {
@@ -170,7 +172,7 @@ async function computeProfitAndLoss({ from, to } = {}) {
       if (a.subType === 'Trading COGS') {
         tradingCogsRows.push(row);
         tradingCogs = round2(tradingCogs + amount);
-      } else if (a.code === '5700') {
+      } else if (a.code === '5700' || a.code === '4050' || a.subType === 'Sales Return') {
         salesDiscounts.push(row);
         totalSalesDiscounts += amount;
       } else if (a.code === '5000' || a.code === '5800' || a.code === '5900' || a.subType === 'COGS') {
@@ -433,6 +435,185 @@ async function computeSalesProfitLoss({ from, to, customerId, productId } = {}) 
     totalTax = round2(totalTax + invTax);
     totalCogs = round2(totalCogs + invCogs);
   }
+
+  // Deduct posted Credit Notes / Sales Returns so Sales Profit & Margin reconciles with P&L
+  const cnFilter = {
+    status: { $in: ['POSTED', 'PARTIALLY_APPLIED', 'APPLIED'] },
+    ...(filter.date ? { date: filter.date } : {}),
+    ...(customerIds ? { customer: { $in: customerIds } } : {}),
+    ...(productIds ? { 'items.product': { $in: productIds } } : {})
+  };
+  const creditNotes = await CreditNote.find(cnFilter)
+    .populate('customer', 'name code')
+    .populate('journalEntry', 'entryNumber')
+    .populate('items.product', 'name sku unit type costPrice')
+    .sort({ date: -1, createdAt: -1 });
+
+  const cnIds = creditNotes.map((cn) => cn._id);
+  const cnMovements = cnIds.length
+    ? await StockMovement.find({
+        sourceType: 'CREDIT_NOTE',
+        sourceId: { $in: cnIds },
+        direction: 'IN'
+      }).sort({ createdAt: 1 })
+    : [];
+
+  const cnMoveMap = {};
+  for (const m of cnMovements) {
+    const key = `${m.sourceId}_${m.product}`;
+    if (!cnMoveMap[key]) cnMoveMap[key] = [];
+    cnMoveMap[key].push(Number(m.unitCost || 0));
+  }
+
+  for (const cn of creditNotes) {
+    let cnQty = 0;
+    let cnGross = 0;
+    let cnDiscount = 0;
+    let cnNet = 0;
+    let cnTax = 0;
+    let cnCogs = 0;
+    const cnLines = [];
+
+    for (const item of cn.items || []) {
+      const prod = item.product;
+      const prodIdStr = prod?._id ? String(prod._id) : String(item.product || '');
+      if (productSet && !productSet.has(prodIdStr)) continue;
+
+      const qty = Number(item.quantity || 0);
+      const unitPrice = Number(item.unitPrice || 0);
+      const discountRate = Number(item.discountRate || 0);
+      const taxRate = Number(item.taxRate || 0);
+
+      const grossSale = round2(qty * unitPrice);
+      const discount = round2((grossSale * discountRate) / 100);
+      const netSale = round2(grossSale - discount);
+      const tax = round2((netSale * taxRate) / 100);
+
+      let unitCost = 0;
+      if (cn.returnStock) {
+        const mKey = `${cn._id}_${prodIdStr}`;
+        if (cnMoveMap[mKey] && cnMoveMap[mKey].length > 0) {
+          unitCost = cnMoveMap[mKey].shift();
+        } else if (prod && prod.type === 'STOCK') {
+          unitCost = Number(prod.costPrice || 0);
+        }
+      }
+
+      const cogs = round2(qty * unitCost);
+      const grossProfit = round2(netSale - cogs);
+      const marginPct = grossSale !== 0 ? round2((grossProfit / grossSale) * 100) : 0;
+
+      const signedQty = cn.returnStock ? -qty : 0;
+      cnQty = round2(cnQty + signedQty);
+      cnGross = round2(cnGross - grossSale);
+      cnDiscount = round2(cnDiscount - discount);
+      cnNet = round2(cnNet - netSale);
+      cnTax = round2(cnTax - tax);
+      cnCogs = round2(cnCogs - cogs);
+
+      cnLines.push({
+        productId: prodIdStr,
+        sku: prod?.sku || '—',
+        productName: prod?.name || item.description || 'Unknown Item',
+        unit: prod?.unit || 'pcs',
+        quantity: signedQty,
+        unitPrice,
+        discountRate,
+        grossSale: -grossSale,
+        discount: -discount,
+        netSale: -netSale,
+        unitCost: round2(unitCost),
+        cogs: -cogs,
+        grossProfit: -grossProfit,
+        marginPct: -marginPct
+      });
+
+      if (!productMap.has(prodIdStr)) {
+        productMap.set(prodIdStr, {
+          _id: prodIdStr,
+          sku: prod?.sku || '—',
+          productName: prod?.name || item.description || 'Unknown Item',
+          unit: prod?.unit || 'pcs',
+          type: prod?.type || 'STOCK',
+          invoices: new Set(),
+          quantity: 0,
+          grossSale: 0,
+          discount: 0,
+          netSale: 0,
+          cogs: 0,
+          grossProfit: 0
+        });
+      }
+      const pAgg = productMap.get(prodIdStr);
+      pAgg.quantity = round2(pAgg.quantity + signedQty);
+      pAgg.grossSale = round2(pAgg.grossSale - grossSale);
+      pAgg.discount = round2(pAgg.discount - discount);
+      pAgg.netSale = round2(pAgg.netSale - netSale);
+      pAgg.cogs = round2(pAgg.cogs - cogs);
+      pAgg.grossProfit = round2(pAgg.netSale - pAgg.cogs);
+    }
+
+    if (cnLines.length === 0) continue;
+
+    const cnProfit = round2(cnNet - cnCogs);
+    const cnMarginPct = cnGross !== 0 ? round2((cnProfit / Math.abs(cnGross)) * 100) : 0;
+
+    invoiceRows.push({
+      _id: cn._id,
+      docType: 'CREDIT_NOTE',
+      returnStock: Boolean(cn.returnStock),
+      date: cn.date,
+      invoiceNumber: cn.creditNoteNumber,
+      status: cn.status,
+      customerId: cn.customer?._id || null,
+      customerCode: cn.customer?.code || '',
+      customerName: cn.customer?.name || 'Unknown',
+      jvId: cn.journalEntry?._id || null,
+      jvNumber: cn.journalEntry?.entryNumber || '',
+      itemCount: cnLines.length,
+      quantity: cnQty,
+      grossSale: cnGross,
+      discount: cnDiscount,
+      netSale: cnNet,
+      tax: cnTax,
+      cogs: cnCogs,
+      grossProfit: cnProfit,
+      marginPct: cnMarginPct,
+      items: cnLines
+    });
+
+    const custIdStr = cn.customer?._id ? String(cn.customer._id) : 'unknown';
+    if (!customerMap.has(custIdStr)) {
+      customerMap.set(custIdStr, {
+        _id: custIdStr,
+        customerCode: cn.customer?.code || '—',
+        customerName: cn.customer?.name || 'Unknown',
+        invoiceCount: 0,
+        quantity: 0,
+        grossSale: 0,
+        discount: 0,
+        netSale: 0,
+        cogs: 0,
+        grossProfit: 0
+      });
+    }
+    const cAgg = customerMap.get(custIdStr);
+    cAgg.quantity = round2(cAgg.quantity + cnQty);
+    cAgg.grossSale = round2(cAgg.grossSale + cnGross);
+    cAgg.discount = round2(cAgg.discount + cnDiscount);
+    cAgg.netSale = round2(cAgg.netSale + cnNet);
+    cAgg.cogs = round2(cAgg.cogs + cnCogs);
+    cAgg.grossProfit = round2(cAgg.netSale - cAgg.cogs);
+
+    totalQty = round2(totalQty + cnQty);
+    totalGrossSale = round2(totalGrossSale + cnGross);
+    totalDiscount = round2(totalDiscount + cnDiscount);
+    totalNetSale = round2(totalNetSale + cnNet);
+    totalTax = round2(totalTax + cnTax);
+    totalCogs = round2(totalCogs + cnCogs);
+  }
+
+  invoiceRows.sort((a, b) => new Date(b.date) - new Date(a.date));
 
   const productRows = Array.from(productMap.values())
     .map((p) => ({
@@ -1240,6 +1421,10 @@ const MOVEMENT_TYPE_LABEL = {
   BILL_VOID: 'Bill Reversal',
   INVOICE: 'Sales Invoice',
   INVOICE_VOID: 'Invoice Reversal',
+  CREDIT_NOTE: 'Sales Return',
+  CREDIT_NOTE_VOID: 'Sales Return Reversal',
+  DEBIT_NOTE: 'Purchase Return',
+  DEBIT_NOTE_VOID: 'Purchase Return Reversal',
   ADJUSTMENT: 'Adjustment',
   OPENING_STOCK: 'Opening Stock',
   TRANSFER: 'Transfer',
@@ -1266,15 +1451,19 @@ async function buildItemActivity({ productId, warehouseId, from, to } = {}) {
 
   // Resolve document numbers for the reference column.
   const idsOf = (types) => movements.filter((m) => types.includes(m.sourceType) && m.sourceId).map((m) => m.sourceId);
-  const [bills, invoices, assemblies] = await Promise.all([
+  const [bills, invoices, assemblies, creditNotes, debitNotes] = await Promise.all([
     Bill.find({ _id: { $in: idsOf(['BILL', 'BILL_VOID']) } }, 'billNumber'),
     Invoice.find({ _id: { $in: idsOf(['INVOICE', 'INVOICE_VOID']) } }, 'invoiceNumber'),
-    Assembly.find({ _id: { $in: idsOf(['ASSEMBLY', 'ASSEMBLY_VOID']) } }, 'assemblyNumber')
+    Assembly.find({ _id: { $in: idsOf(['ASSEMBLY', 'ASSEMBLY_VOID']) } }, 'assemblyNumber'),
+    CreditNote.find({ _id: { $in: idsOf(['CREDIT_NOTE', 'CREDIT_NOTE_VOID']) } }, 'creditNoteNumber'),
+    DebitNote.find({ _id: { $in: idsOf(['DEBIT_NOTE', 'DEBIT_NOTE_VOID']) } }, 'debitNoteNumber')
   ]);
   const refById = {};
   bills.forEach((d) => { refById[String(d._id)] = d.billNumber; });
   invoices.forEach((d) => { refById[String(d._id)] = d.invoiceNumber; });
   assemblies.forEach((d) => { refById[String(d._id)] = d.assemblyNumber; });
+  creditNotes.forEach((d) => { refById[String(d._id)] = d.creditNoteNumber; });
+  debitNotes.forEach((d) => { refById[String(d._id)] = d.debitNoteNumber; });
 
   const byProduct = {};
   movements.forEach((m) => { (byProduct[String(m.product)] ||= []).push(m); });
@@ -1362,6 +1551,12 @@ async function buildCustomerLedger({ customerId, from, to } = {}) {
       ...(toDate ? { date: { $lte: toDate } } : {})
     }).populate('journalEntry', 'entryNumber').sort({ date: 1 });
 
+    const creditNotes = await CreditNote.find({
+      customer: customer._id,
+      status: { $nin: ['DRAFT', 'POSTING', 'VOID'] },
+      ...(toDate ? { date: { $lte: toDate } } : {})
+    }).populate('journalEntry', 'entryNumber').sort({ date: 1 });
+
     const customerInvoiceIds = invoices.map((i) => i._id);
     const customerInvoiceIdSet = new Set(customerInvoiceIds.map(String));
     const projectOffsets = customerInvoiceIds.length
@@ -1404,6 +1599,15 @@ async function buildCustomerLedger({ customerId, from, to } = {}) {
 
     const allEntries = [
       ...invoices.map((i) => ({ date: i.date, type: 'Invoice', ref: i.invoiceNumber, jvId: i.journalEntry?._id || null, jvNumber: i.journalEntry?.entryNumber || '', debit: i.grandTotal, credit: 0 })),
+      ...creditNotes.map((cn) => ({
+        date: cn.date,
+        type: cn.returnStock ? 'Sales Return' : 'Credit Note',
+        ref: cn.creditNoteNumber,
+        jvId: cn.journalEntry?._id || null,
+        jvNumber: cn.journalEntry?.entryNumber || '',
+        debit: 0,
+        credit: cn.grandTotal
+      })),
       ...receipts.flatMap((r) => {
         const jv = { jvId: r.journalEntry?._id || null, jvNumber: r.journalEntry?.entryNumber || '' };
         const discount = round2((r.allocations || []).reduce((s, a) => s + (a.discount || 0), 0));
@@ -1484,8 +1688,23 @@ async function buildSupplierLedger({ supplierId, from, to } = {}) {
       ...(toDate ? { date: { $lte: toDate } } : {})
     }).populate('journalEntry', 'entryNumber').sort({ date: 1 });
 
+    const debitNotes = await DebitNote.find({
+      supplier: supplier._id,
+      status: { $nin: ['DRAFT', 'POSTING', 'VOID'] },
+      ...(toDate ? { date: { $lte: toDate } } : {})
+    }).populate('journalEntry', 'entryNumber').sort({ date: 1 });
+
     const allEntries = [
       ...bills.map((b) => ({ date: b.date, type: 'Bill', ref: b.billNumber, jvId: b.journalEntry?._id || null, jvNumber: b.journalEntry?.entryNumber || '', debit: 0, credit: b.grandTotal })),
+      ...debitNotes.map((dn) => ({
+        date: dn.date,
+        type: dn.returnStock ? 'Purchase Return' : 'Debit Note',
+        ref: dn.debitNoteNumber,
+        jvId: dn.journalEntry?._id || null,
+        jvNumber: dn.journalEntry?.entryNumber || '',
+        debit: dn.grandTotal,
+        credit: 0
+      })),
       ...payments.flatMap((p) => {
         const jv = { jvId: p.journalEntry?._id || null, jvNumber: p.journalEntry?.entryNumber || '' };
         const discount = round2((p.allocations || []).reduce((s, a) => s + (a.discount || 0), 0));
@@ -1549,10 +1768,11 @@ exports.salesJournal = async (req, res, next) => {
     const customerIds = parseIdList(customerId);
     if (customerIds) filter.customer = { $in: customerIds };
 
-    const [invoices, receipts] = await Promise.all([
+    const [invoices, receipts, creditNotes] = await Promise.all([
       // Drafts were never posted and voids are reversed, so neither is in the books.
       Invoice.find({ ...filter, status: { $nin: ['DRAFT', 'VOID'] } }).populate('customer', 'name code').populate('journalEntry', 'entryNumber').sort({ date: -1 }),
-      Receipt.find(filter).populate('customer', 'name code').populate('journalEntry', 'entryNumber').sort({ date: -1 })
+      Receipt.find(filter).populate('customer', 'name code').populate('journalEntry', 'entryNumber').sort({ date: -1 }),
+      CreditNote.find({ ...filter, status: { $nin: ['DRAFT', 'POSTING', 'VOID'] } }).populate('customer', 'name code').populate('journalEntry', 'entryNumber').sort({ date: -1 })
     ]);
 
     const rows = [
@@ -1567,6 +1787,19 @@ exports.salesJournal = async (req, res, next) => {
         debit: round2(i.grandTotal || 0),
         credit: 0,
         status: i.status
+      })),
+      ...creditNotes.map((cn) => ({
+        _id: cn._id,
+        date: cn.date,
+        type: cn.returnStock ? 'Sales Return' : 'Credit Note',
+        reference: cn.creditNoteNumber,
+        jvId: cn.journalEntry?._id || null,
+        jvNumber: cn.journalEntry?.entryNumber || '',
+        customer: cn.customer?.name || 'Unknown',
+        description: cn.reason || cn.notes || '',
+        debit: 0,
+        credit: round2(cn.grandTotal || 0),
+        status: cn.status
       })),
       ...receipts.flatMap((r) => {
         const row = {
@@ -1608,10 +1841,11 @@ exports.purchaseJournal = async (req, res, next) => {
     const supplierIds = parseIdList(supplierId);
     if (supplierIds) filter.supplier = { $in: supplierIds };
 
-    const [bills, payments] = await Promise.all([
+    const [bills, payments, debitNotes] = await Promise.all([
       // Drafts were never posted and voids are reversed, so neither is in the books.
       Bill.find({ ...filter, status: { $nin: ['DRAFT', 'VOID'] } }).populate('supplier', 'name code').populate('journalEntry', 'entryNumber').sort({ date: -1 }),
-      Payment.find(filter).populate('supplier', 'name code').populate('journalEntry', 'entryNumber').sort({ date: -1 })
+      Payment.find(filter).populate('supplier', 'name code').populate('journalEntry', 'entryNumber').sort({ date: -1 }),
+      DebitNote.find({ ...filter, status: { $nin: ['DRAFT', 'POSTING', 'VOID'] } }).populate('supplier', 'name code').populate('journalEntry', 'entryNumber').sort({ date: -1 })
     ]);
 
     const rows = [
@@ -1626,6 +1860,19 @@ exports.purchaseJournal = async (req, res, next) => {
         debit: 0,
         credit: round2(b.grandTotal || 0),
         status: b.status
+      })),
+      ...debitNotes.map((dn) => ({
+        _id: dn._id,
+        date: dn.date,
+        type: dn.returnStock ? 'Purchase Return' : 'Debit Note',
+        reference: dn.debitNoteNumber,
+        jvId: dn.journalEntry?._id || null,
+        jvNumber: dn.journalEntry?.entryNumber || '',
+        supplier: dn.supplier?.name || 'Unknown',
+        description: dn.reason || dn.notes || '',
+        debit: round2(dn.grandTotal || 0),
+        credit: 0,
+        status: dn.status
       })),
       ...payments.flatMap((p) => {
         const row = {
@@ -2038,12 +2285,42 @@ async function computeAgedReceivables({ asOf, customerId } = {}) {
   }).populate('customer', 'name code');
 
   const invoiceIds = invoices.map((i) => i._id);
-  const receipts = await Receipt.find({ 'allocations.invoice': { $in: invoiceIds }, date: { $lte: cutoff } });
+  const invoiceIdSet = new Set(invoiceIds.map(String));
+  const [receipts, creditNotes] = await Promise.all([
+    Receipt.find({ 'allocations.invoice': { $in: invoiceIds }, date: { $lte: cutoff } }),
+    CreditNote.find({
+      status: { $in: ['POSTED', 'PARTIALLY_APPLIED', 'APPLIED'] },
+      date: { $lte: cutoff },
+      ...(customerIds ? { customer: { $in: customerIds } } : {})
+    }).populate('customer', 'name code')
+  ]);
   const paidByInvoice = {};
   for (const r of receipts) {
     for (const a of r.allocations) {
       const key = a.invoice.toString();
       paidByInvoice[key] = (paidByInvoice[key] || 0) + a.amount + (a.discount || 0);
+    }
+  }
+  const unappliedCreditRows = [];
+  for (const cn of creditNotes) {
+    let appliedBeforeCutoff = 0;
+    for (const a of cn.allocations || []) {
+      const key = a.invoice.toString();
+      if (invoiceIdSet.has(key)) {
+        paidByInvoice[key] = (paidByInvoice[key] || 0) + Number(a.amount || 0);
+        appliedBeforeCutoff += Number(a.amount || 0);
+      }
+    }
+    const unapplied = round2(cn.grandTotal - appliedBeforeCutoff);
+    if (unapplied > 0) {
+      unappliedCreditRows.push({
+        customer: cn.customer?.name,
+        invoiceNumber: `${cn.creditNoteNumber} (Credit)`,
+        dueDate: cn.date,
+        balanceDue: -unapplied,
+        daysOverdue: 0,
+        bucket: 'Unapplied Credit'
+      });
     }
   }
 
@@ -2088,7 +2365,8 @@ async function computeAgedReceivables({ asOf, customerId } = {}) {
         bucket: agingBucket(daysOverdue)
       };
     })
-    .filter(Boolean);
+    .filter(Boolean)
+    .concat(unappliedCreditRows);
 
   return { rows, asOf: asOf || null };
 }
@@ -2112,12 +2390,42 @@ async function computeAgedPayables({ asOf, supplierId } = {}) {
   }).populate('supplier', 'name code');
 
   const billIds = bills.map((b) => b._id);
-  const payments = await Payment.find({ 'allocations.bill': { $in: billIds }, date: { $lte: cutoff } });
+  const billIdSet = new Set(billIds.map(String));
+  const [payments, debitNotes] = await Promise.all([
+    Payment.find({ 'allocations.bill': { $in: billIds }, date: { $lte: cutoff } }),
+    DebitNote.find({
+      status: { $in: ['POSTED', 'PARTIALLY_APPLIED', 'APPLIED'] },
+      date: { $lte: cutoff },
+      ...(supplierIds ? { supplier: { $in: supplierIds } } : {})
+    }).populate('supplier', 'name code')
+  ]);
   const paidByBill = {};
   for (const p of payments) {
     for (const a of p.allocations) {
       const key = a.bill.toString();
       paidByBill[key] = (paidByBill[key] || 0) + a.amount + (a.discount || 0);
+    }
+  }
+  const unappliedDebitRows = [];
+  for (const dn of debitNotes) {
+    let appliedBeforeCutoff = 0;
+    for (const a of dn.allocations || []) {
+      const key = a.bill.toString();
+      if (billIdSet.has(key)) {
+        paidByBill[key] = (paidByBill[key] || 0) + Number(a.amount || 0);
+        appliedBeforeCutoff += Number(a.amount || 0);
+      }
+    }
+    const unapplied = round2(dn.grandTotal - appliedBeforeCutoff);
+    if (unapplied > 0) {
+      unappliedDebitRows.push({
+        supplier: dn.supplier?.name,
+        billNumber: `${dn.debitNoteNumber} (Debit)`,
+        dueDate: dn.date,
+        balanceDue: -unapplied,
+        daysOverdue: 0,
+        bucket: 'Unapplied Debit'
+      });
     }
   }
 
@@ -2135,7 +2443,8 @@ async function computeAgedPayables({ asOf, supplierId } = {}) {
         bucket: agingBucket(daysOverdue)
       };
     })
-    .filter(Boolean);
+    .filter(Boolean)
+    .concat(unappliedDebitRows);
 
   return { rows, asOf: asOf || null };
 }

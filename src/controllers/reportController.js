@@ -2130,7 +2130,7 @@ exports.generalLedger = async (req, res, next) => {
               jvId: entry._id,
               jvNumber: entry.entryNumber,
               reference: entry.reference || entry._id.toString().slice(0, 8),
-              description: entry.narration || '',
+              description: (matchingLines.length > 1 && line.memo) ? line.memo : (entry.narration || ''),
               debit: line.debit,
               credit: line.credit
             });

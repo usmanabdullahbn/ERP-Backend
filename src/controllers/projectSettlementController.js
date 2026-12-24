@@ -283,7 +283,20 @@ async function buildAndPostSettlement({ projectNumber, body, userId }) {
       });
     }
 
-    if (fabricatorNetCost > 0) {
+    if (fabricatorQuotation > 0 && maalInvoiceAmount > 0) {
+      jv1Lines.push({
+        account: fabricatorAccDoc._id,
+        debit: 0,
+        credit: fabricatorQuotation,
+        memo: `Fabricator Quotation — ${fabDisplay} (${refLabel})`
+      });
+      jv1Lines.push({
+        account: fabricatorAccDoc._id,
+        debit: maalInvoiceAmount,
+        credit: 0,
+        memo: `Less: Maal ${maalInvNumbersLabel || 'Invoice'} adjusted against ${fabDisplay} quotation`
+      });
+    } else if (fabricatorNetCost > 0) {
       jv1Lines.push({
         account: fabricatorAccDoc._id,
         debit: 0,
